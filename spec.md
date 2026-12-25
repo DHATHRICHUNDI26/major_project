@@ -678,3 +678,24 @@ The final system will provide a unified platform for registering, monitoring, di
 It will automate routine monitoring and diagnostic tasks while preserving human control over retraining, optimization, and model promotion.
 
 The platform aims to reduce model maintenance effort, improve visibility into model health, and support reliable ML model lifecycle management.
+
+Finalized Technology Stack
+Component	Technology
+Frontend	React.js
+Build Tool	Vite
+Styling	CSS3
+API Communication	Axios
+Charts	Recharts
+Backend	FastAPI
+Database	PostgreSQL
+ORM	SQLAlchemy
+Migrations	Alembic
+Authentication	JWT + Argon2
+ML Libraries	Scikit-learn, Pandas, NumPy, SciPy, XGBoost
+Drift Detection	Evidently AI
+Background Processing	Celery
+Message Broker	Redis
+Experiment Tracking	MLflow
+Hyperparameter Optimization	Optuna
+File Storage	Local Filesystem
+External API Client	HTTPX

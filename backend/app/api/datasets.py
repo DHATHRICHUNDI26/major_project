@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session
 from app.api.deps import get_current_user
 from app.database.session import get_db
 from app.models.user import User
+from app.models.dataset_version import DatasetVersion
 from app.schemas.dataset import (
     DatasetCreate,
     DatasetUpdate,
@@ -58,6 +59,25 @@ from app.schemas.dataset_visualization import (
 from app.services.dataset_visualization_service import (
     get_dataset_visualizations,
 )
+from app.schemas.dataset_preprocessing import (
+    PreprocessingRequest,
+    PreprocessingRecommendationResponse,
+    DatasetVersionResponse,
+)
+from app.services.dataset_data_service import (
+    load_dataset_dataframe,
+)
+
+from app.services.dataset_preprocessing_service import (
+    detect_column_types,
+    generate_preprocessing_recommendations,
+    preprocess_dataframe,
+)
+
+from app.services.dataset_version_service import (
+    create_dataset_version,
+)
+
 
 router = APIRouter(
     prefix="/datasets",
@@ -171,28 +191,53 @@ def remove_dataset(
             detail="Dataset not found",
         )
 
-    # 2. Preserve the physical file path.
+    # 2. Preserve the original dataset file path.
     old_file_path = dataset.file_path
 
-    # 3. Delete the database record.
-    # If the commit fails, the service rolls back
-    # and the physical file remains untouched.
+    # 3. Collect all processed version file paths
+    # before the database cascade deletes their records.
+    versions = (
+        db.query(DatasetVersion)
+        .filter(
+            DatasetVersion.dataset_id == dataset.id,
+            DatasetVersion.uploaded_by == current_user.id,
+        )
+        .all()
+    )
+
+    version_file_paths = [
+        version.file_path
+        for version in versions
+        if version.file_path
+    ]
+
+    # 4. Delete the dataset and its version records.
+    # If the database operation fails, no physical files
+    # will be deleted.
     delete_dataset(
         db=db,
         dataset=dataset,
     )
 
-    # 4. Delete the physical file only after
-    # successful database deletion.
+    # 5. Collect all physical files for cleanup.
+    files_to_delete = []
+
     if old_file_path:
+        files_to_delete.append(old_file_path)
+
+    files_to_delete.extend(version_file_paths)
+
+    # 6. Delete physical files only after successful
+    # database deletion.
+    for file_path in files_to_delete:
         try:
             delete_uploaded_file(
-                file_path=old_file_path,
+                file_path=file_path,
                 user_id=current_user.id,
             )
         except (OSError, ValueError):
             # Database deletion has already succeeded.
-            # Physical cleanup can be handled separately.
+            # Failed physical cleanup can be handled separately.
             pass
 
 @router.get("/{dataset_id}/download")
@@ -704,3 +749,385 @@ def get_dataset_visualizations_endpoint(
             status_code=500,
             detail="Unable to generate dataset visualizations",
         )
+
+@router.post(
+    "/{dataset_id}/preprocessing/recommendations",
+    response_model=PreprocessingRecommendationResponse,
+)
+def get_preprocessing_recommendations(
+    dataset_id: UUID,
+    target_column: str | None = Query(default=None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Generate preprocessing recommendations for a dataset."""
+
+    # 1. Verify dataset ownership.
+    dataset = get_user_dataset(
+        db=db,
+        dataset_id=dataset_id,
+        user_id=current_user.id,
+    )
+
+    if dataset is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Dataset not found",
+        )
+
+    # 2. Validate dataset file metadata.
+    if (
+        not dataset.file_path
+        or not dataset.file_name
+        or not dataset.file_type
+    ):
+        raise HTTPException(
+            status_code=404,
+            detail="Dataset file not found",
+        )
+
+    # 3. Validate the user's storage directory.
+    user_directory = (
+        file_service.STORAGE_ROOT / str(current_user.id)
+    ).resolve()
+
+    target_path = Path(dataset.file_path).resolve()
+
+    try:
+        target_path.relative_to(user_directory)
+
+    except ValueError:
+        raise HTTPException(
+            status_code=404,
+            detail="Dataset file not found",
+        )
+
+    if not target_path.is_file():
+        raise HTTPException(
+            status_code=404,
+            detail="Dataset file not found",
+        )
+
+    if dataset.file_type not in ("csv", "xlsx"):
+        raise HTTPException(
+            status_code=400,
+            detail="Unsupported dataset file type",
+        )
+
+    # 4. Load the dataset and generate recommendations.
+       # 4. Load the dataset and generate recommendations.
+    try:
+        dataframe = load_dataset_dataframe(
+            file_path=str(target_path),
+            file_type=dataset.file_type,
+        )
+
+        recommendation_result = generate_preprocessing_recommendations(
+            df=dataframe,
+            target_column=target_column,
+        )
+
+        return PreprocessingRecommendationResponse(
+            dataset_id=dataset.id,
+            numerical_columns=recommendation_result["numerical_columns"],
+            categorical_columns=recommendation_result["categorical_columns"],
+            recommended_config=recommendation_result["recommended_config"],
+            warnings=recommendation_result["warnings"],
+        )
+
+    except FileNotFoundError:
+        raise HTTPException(
+            status_code=404,
+            detail="Dataset file not found",
+        )
+
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=str(exc),
+        )
+
+    except Exception:
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to generate preprocessing recommendations",
+        )
+
+@router.post(
+    "/{dataset_id}/preprocess",
+    response_model=DatasetVersionResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def preprocess_dataset_endpoint(
+    dataset_id: UUID,
+    request: PreprocessingRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Preprocess a dataset and create a new dataset version."""
+
+    # 1. Verify dataset ownership.
+    dataset = get_user_dataset(
+        db=db,
+        dataset_id=dataset_id,
+        user_id=current_user.id,
+    )
+
+    if dataset is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Dataset not found",
+        )
+
+    # 2. Validate dataset file metadata.
+    if (
+        not dataset.file_path
+        or not dataset.file_name
+        or not dataset.file_type
+    ):
+        raise HTTPException(
+            status_code=404,
+            detail="Dataset file not found",
+        )
+
+    # 3. Validate the user's storage directory.
+    user_directory = (
+        file_service.STORAGE_ROOT / str(current_user.id)
+    ).resolve()
+
+    target_path = Path(dataset.file_path).resolve()
+
+    try:
+        target_path.relative_to(user_directory)
+
+    except ValueError:
+        raise HTTPException(
+            status_code=404,
+            detail="Dataset file not found",
+        )
+
+    if not target_path.is_file():
+        raise HTTPException(
+            status_code=404,
+            detail="Dataset file not found",
+        )
+
+    if dataset.file_type not in ("csv", "xlsx"):
+        raise HTTPException(
+            status_code=400,
+            detail="Unsupported dataset file type",
+        )
+
+    try:
+        # 4. Load the original dataset.
+        dataframe = load_dataset_dataframe(
+            file_path=str(target_path),
+            file_type=dataset.file_type,
+        )
+
+        # 5. Apply preprocessing.
+        processed_dataframe, metadata = preprocess_dataframe(
+            df=dataframe,
+            request=request,
+        )
+
+        # 6. Create a new dataset version.
+        version = create_dataset_version(
+            db=db,
+            dataset=dataset,
+            user_id=current_user.id,
+            dataframe=processed_dataframe,
+            file_type=dataset.file_type,
+            target_column=request.target_column,
+            preprocessing_metadata=metadata,
+            preprocessing_config=request.model_dump(mode="json"),
+        )
+
+        return version
+
+    except FileNotFoundError:
+        raise HTTPException(
+            status_code=404,
+            detail="Dataset file not found",
+        )
+
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=str(exc),
+        )
+
+    except Exception:
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to preprocess dataset",
+        )
+@router.get(
+    "/{dataset_id}/versions",
+    response_model=list[DatasetVersionResponse],
+)
+def list_dataset_versions(
+    dataset_id: UUID,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """List all versions belonging to the authenticated user's dataset."""
+
+    # 1. Verify dataset ownership.
+    dataset = get_user_dataset(
+        db=db,
+        dataset_id=dataset_id,
+        user_id=current_user.id,
+    )
+
+    if dataset is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Dataset not found",
+        )
+
+    # 2. Retrieve versions belonging to this dataset and user.
+    versions = (
+        db.query(DatasetVersion)
+        .filter(
+            DatasetVersion.dataset_id == dataset.id,
+            DatasetVersion.uploaded_by == current_user.id,
+        )
+        .order_by(
+            DatasetVersion.version_number.desc()
+        )
+        .all()
+    )
+
+    return versions
+
+@router.get(
+    "/{dataset_id}/versions/{version_id}",
+    response_model=DatasetVersionResponse,
+)
+def get_dataset_version(
+    dataset_id: UUID,
+    version_id: UUID,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Retrieve a specific version of the authenticated user's dataset."""
+
+    # 1. Verify dataset ownership.
+    dataset = get_user_dataset(
+        db=db,
+        dataset_id=dataset_id,
+        user_id=current_user.id,
+    )
+
+    if dataset is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Dataset not found",
+        )
+
+    # 2. Retrieve the requested version with ownership checks.
+    version = (
+        db.query(DatasetVersion)
+        .filter(
+            DatasetVersion.id == version_id,
+            DatasetVersion.dataset_id == dataset.id,
+            DatasetVersion.uploaded_by == current_user.id,
+        )
+        .first()
+    )
+
+    if version is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Dataset version not found",
+        )
+
+    return version
+
+@router.get(
+    "/{dataset_id}/versions/{version_id}/download",
+)
+def download_dataset_version(
+    dataset_id: UUID,
+    version_id: UUID,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Download a specific version of the authenticated user's dataset."""
+
+    # 1. Verify dataset ownership.
+    dataset = get_user_dataset(
+        db=db,
+        dataset_id=dataset_id,
+        user_id=current_user.id,
+    )
+
+    if dataset is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Dataset not found",
+        )
+
+    # 2. Retrieve the requested version with ownership checks.
+    version = (
+        db.query(DatasetVersion)
+        .filter(
+            DatasetVersion.id == version_id,
+            DatasetVersion.dataset_id == dataset.id,
+            DatasetVersion.uploaded_by == current_user.id,
+        )
+        .first()
+    )
+
+    if version is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Dataset version not found",
+        )
+
+    # 3. Resolve the authenticated user's storage directory.
+    user_directory = (
+        file_service.STORAGE_ROOT / str(current_user.id)
+    ).resolve()
+
+    # 4. Resolve the stored version file path.
+    target_path = Path(version.file_path).resolve()
+
+    # 5. Prevent directory traversal and cross-user file access.
+    try:
+        target_path.relative_to(user_directory)
+    except ValueError:
+        raise HTTPException(
+            status_code=404,
+            detail="Dataset version file not found",
+        )
+
+    # 6. Verify that the physical file exists.
+    if not target_path.is_file():
+        raise HTTPException(
+            status_code=404,
+            detail="Dataset version file not found",
+        )
+
+    # 7. Determine a safe download filename.
+    stored_filename = target_path.name
+
+    schema_info = version.schema_info or {}
+    original_filename = schema_info.get("file_name")
+
+    if (
+        isinstance(original_filename, str)
+        and original_filename
+        and Path(original_filename).name == original_filename
+    ):
+        download_filename = original_filename
+    else:
+        download_filename = stored_filename
+
+    # 8. Return the processed version as a download.
+    return FileResponse(
+        path=target_path,
+        filename=download_filename,
+        media_type="application/octet-stream",
+    )

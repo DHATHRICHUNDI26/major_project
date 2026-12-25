@@ -55,7 +55,7 @@ def load_dataset_dataframe(
     if normalized_type == "csv":
         return load_csv_dataframe(file_path)
 
-    if normalized_type == "xlsx":
+    if normalized_type == "xlsx":   
         return load_xlsx_dataframe(file_path)
 
     raise ValueError("Unsupported dataset file type")

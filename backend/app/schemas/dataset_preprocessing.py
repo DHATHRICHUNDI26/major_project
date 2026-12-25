@@ -2,8 +2,7 @@
 from typing import Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, Field, model_validator
-
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 MissingValueStrategy = Literal[
     "mean",
@@ -140,6 +139,7 @@ class PreprocessingRecommendationResponse(BaseModel):
 
 
 class DatasetVersionResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
     id: UUID
     dataset_id: UUID
 
